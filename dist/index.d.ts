@@ -717,6 +717,13 @@ export interface RawSensorPreviewData {
   preview_width: number;
   preview_height: number;
   data: Uint16Array;
+  /** Worker-side stages; preparationThreads includes the owning worker. */
+  timings: {
+    unpackMs: number;
+    preparationMs: number;
+    preparationThreads: number;
+    previewCopyMs: number;
+  };
 }
 
 /**

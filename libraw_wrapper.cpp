@@ -14,6 +14,7 @@
 
 // LibRaw includes
 #include "libraw/libraw.h"
+#include "libraw/libraw_parallel.h"
 
 #if defined(USE_JPEG)
 #include <jpeglib.h>
@@ -49,6 +50,15 @@ public:
 
 	int valid() override {
 		return bytes_ && control_ && capacity_ > 0;
+	}
+
+	const unsigned char* read_buffer(size_t bytes) override {
+		if (position_ > capacity_ || bytes > capacity_ - position_) return nullptr;
+		const size_t available = waitFor(position_ + bytes);
+		if (position_ > available || bytes > available - position_) return nullptr;
+		const unsigned char* result = bytes_ + position_;
+		position_ += bytes;
+		return result;
 	}
 
 	int read(void* target, size_t itemSize, size_t itemCount) override {
@@ -1532,7 +1542,10 @@ public:
 			return val::undefined();
 		}
 
+		const double unpackStart = emscripten_get_now();
 		ensureUnpacked();
+		const double unpackMs = emscripten_get_now() - unpackStart;
+		const double preparationStart = emscripten_get_now();
 
 		auto &raw = processor_->imgdata.rawdata;
 		auto &sizes = processor_->imgdata.sizes;
@@ -1590,7 +1603,45 @@ public:
 			);
 		}
 
-		for (unsigned previewY = 0; previewY < previewHeight; ++previewY) {
+
+		// Exact Bayer half-resolution uses one complete 2x2 cell per output.
+		// Resolve the pattern once; retain integer rounding and the mono channel.
+		const unsigned filters = processor_->imgdata.idata.filters;
+		bool bayerHalf = filters && filters != 9 && filters != 1 &&
+			previewWidth * 2 == sizes.raw_width && previewHeight * 2 == sizes.raw_height;
+		unsigned channelIndices[4][4] = {};
+		for (unsigned phase = 0; bayerHalf && phase < 4; ++phase) {
+			unsigned counts[3] = {};
+			for (unsigned c = 0; c < 4; ++c) {
+				const unsigned color = (filters >> ((((((phase * 2 + c / 2) << 1) & 14) + (c & 1)) << 1))) & 3;
+				const unsigned channel = color == 3 ? 1 : color;
+				channelIndices[phase][channel == 1 && counts[channel] ? 3 : channel] = c;
+				++counts[channel];
+			}
+			bayerHalf = counts[0] == 1 && counts[1] == 2 && counts[2] == 1;
+		}
+		const unsigned preparationThreads = libraw_parallel_rows(
+			previewHeight, preview.size() * sizeof(uint16_t),
+			[&](unsigned first, unsigned last) {
+		if (bayerHalf) {
+			for (unsigned y = first; y < last; ++y) {
+				const auto *row0 = reinterpret_cast<const uint16_t *>(
+					reinterpret_cast<const uint8_t *>(raw.raw_image) + size_t(y * 2) * sourceRowBytes);
+				const auto *row1 = reinterpret_cast<const uint16_t *>(
+					reinterpret_cast<const uint8_t *>(row0) + sourceRowBytes);
+				const unsigned *indices = channelIndices[y & 3];
+				uint16_t *output = preview.data() + size_t(y) * previewWidth * 4;
+				for (unsigned x = 0; x < previewWidth; ++x, output += 4) {
+					const unsigned values[4] = {row0[x * 2], row0[x * 2 + 1], row1[x * 2], row1[x * 2 + 1]};
+					output[0] = values[indices[0]];
+					output[1] = (values[indices[1]] + values[indices[3]]) / 2;
+					output[2] = values[indices[2]];
+					output[3] = (values[0] + values[1] + values[2] + values[3]) / 4;
+				}
+			}
+			return;
+		}
+		for (unsigned previewY = first; previewY < last; ++previewY) {
 			const unsigned sourceTop = sourceTops[previewY];
 			const unsigned sourceBottom = sourceBottoms[previewY];
 			for (unsigned previewX = 0; previewX < previewWidth; ++previewX) {
@@ -1653,6 +1704,9 @@ public:
 			}
 		}
 
+		});
+		const double preparationMs = emscripten_get_now() - preparationStart;
+
 		val resultObj = val::object();
 		resultObj.set("raw_height", sizes.raw_height);
 		resultObj.set("raw_width", sizes.raw_width);
@@ -1663,6 +1717,7 @@ public:
 		resultObj.set("raw_pitch", static_cast<unsigned>(sourceRowBytes));
 		resultObj.set("preview_width", previewWidth);
 		resultObj.set("preview_height", previewHeight);
+		const double copyStart = emscripten_get_now();
 		resultObj.set(
 			"data",
 			toJSTypedArray(
@@ -1671,6 +1726,13 @@ public:
 				reinterpret_cast<uint8_t*>(preview.data())
 			)
 		);
+		val timings = val::object();
+		timings.set("unpackMs", unpackMs);
+		timings.set("preparationMs", preparationMs);
+		timings.set("preparationThreads", preparationThreads);
+		timings.set("previewCopyMs", emscripten_get_now() - copyStart);
+		resultObj.set("timings", timings);
+
 		return resultObj;
 	}
 

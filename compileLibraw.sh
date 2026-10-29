@@ -40,7 +40,7 @@ if [ "${FORCE_LIBS:-0}" = "1" ] || [ ! -f libs/libraw.a ] || [ ! -f libs/liblcms
 	# Pin Colorplane's privacy-preserving fork. This revision leaves Sony's
 	# encrypted SR2 metadata block opaque while retaining public RAW decoding.
 	LIBRAW_REPOSITORY="https://github.com/colorplane/LibRaw.git"
-	LIBRAW_REVISION="3d376015b1e81f9dd711b34185854917ae217a4a"
+	LIBRAW_REVISION="37d4a9fdcd05f18835b534ec8228e76d2a66eab2"
 	echo -e "\n==> Cloning Colorplane LibRaw (${LIBRAW_REVISION})..."
 	git clone --filter=blob:none --no-checkout "${LIBRAW_REPOSITORY}" LibRawSource
 	git -C LibRawSource checkout --detach "${LIBRAW_REVISION}"
@@ -76,8 +76,8 @@ if [ "${FORCE_LIBS:-0}" = "1" ] || [ ! -f libs/libraw.a ] || [ ! -f libs/liblcms
 	  --enable-jpeg \
 	  --disable-shared \
 	  --disable-examples \
-	  CFLAGS="-O3 -flto -ffast-math -msimd128 -DNDEBUG -DUSE_LCMS2 -DUSE_JPEG -DUSE_JPEG8 -sUSE_LIBJPEG=1 -I../includes" \
-	  CXXFLAGS="-O3 -flto -ffast-math -msimd128 -DNDEBUG -DUSE_LCMS2 -DUSE_JPEG -DUSE_JPEG8 -sUSE_LIBJPEG=1 -I../includes" \
+	  CFLAGS="-O3 -flto -ffast-math -msimd128 -pthread -DNDEBUG -DUSE_LCMS2 -DUSE_JPEG -DUSE_JPEG8 -sUSE_LIBJPEG=1 -I../includes" \
+	  CXXFLAGS="-O3 -flto -ffast-math -msimd128 -pthread -DNDEBUG -DUSE_LCMS2 -DUSE_JPEG -DUSE_JPEG8 -sUSE_LIBJPEG=1 -I../includes" \
 	  LDFLAGS="-s USE_PTHREADS=1 -sUSE_LIBJPEG=1 -lpthread -L../libs/ -llcms2"
 
 	echo -e "\n==> Building LibRaw..."
@@ -109,6 +109,8 @@ emcc \
   -s ALLOW_MEMORY_GROWTH=1 \
   -s INITIAL_MEMORY=256MB \
   -s USE_PTHREADS=1 \
+  -sPTHREAD_POOL_SIZE="Math.max(0, (navigator.hardwareConcurrency || 1) - 1)" \
+  -sPTHREAD_POOL_SIZE_STRICT=2 \
   -s ENVIRONMENT="web,worker" \
   -msimd128 \
   -O3 -flto -pthread \

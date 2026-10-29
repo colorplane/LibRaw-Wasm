@@ -7,7 +7,9 @@ let module;
 
 async function initLibRaw() {
 	ready = (async () => {
-		module = await LibRawModule();
+		// Pthreads must bootstrap the standalone Emscripten module, not this
+		// RPC worker (whose message handler owns the public decoder calls).
+		module = await LibRawModule({mainScriptUrlOrBlob: new URL('./libraw.js', import.meta.url).href});
 		LibRawClass = module.LibRaw;
 		raw = new LibRawClass();
 	})();
