@@ -14,7 +14,7 @@
 		"benchmark:streaming": "node test/integration/streaming-benchmark.mjs",
 		"compile": "bash compileLibraw.sh",
 		"test": "node test/worker-reply-routing.test.mjs",
-		"test:integration": "node test/integration/decode.test.mjs && node test/integration/parallel.test.mjs"
+		"test:integration": "node test/integration/decode.test.mjs && node test/integration/parallel.test.mjs && node test/integration/dng-parallel.test.mjs"
 	},
 	"files": [
 		"dist/*"

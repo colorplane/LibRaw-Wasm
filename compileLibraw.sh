@@ -10,7 +10,7 @@ set -e
 # Set FORCE_LIBS=1 to force a full rebuild (CI sets this automatically whenever
 # compileLibraw.sh itself changes).
 #---------------------------------------------------------------------------------
-if [ "${FORCE_LIBS:-0}" = "1" ] || [ ! -f libs/libraw.a ] || [ ! -f libs/liblcms2.a ]; then
+if [ "${FORCE_LIBS:-0}" = "1" ] || [ ! -f libs/libraw_r.a ] || [ ! -f libs/liblcms2.a ]; then
 	echo -e "\n==> Building LCMS + LibRaw static libraries from source..."
 	rm -rf libs includes LibRawSource lcms2 2>/dev/null || true
 	mkdir libs
@@ -37,10 +37,10 @@ if [ "${FORCE_LIBS:-0}" = "1" ] || [ ! -f libs/libraw.a ] || [ ! -f libs/liblcms
 	#-------------------------------------------------------------------------------
 	# 1) Download & Prepare LibRaw
 	#-------------------------------------------------------------------------------
-	# Pin Colorplane's privacy-preserving fork. This revision leaves Sony's
-	# encrypted SR2 metadata block opaque while retaining public RAW decoding.
+	# Pin Colorplane's fork, including parallel tiled DNG decoding. Sony's
+	# encrypted SR2 metadata block remains opaque.
 	LIBRAW_REPOSITORY="https://github.com/colorplane/LibRaw.git"
-	LIBRAW_REVISION="37d4a9fdcd05f18835b534ec8228e76d2a66eab2"
+	LIBRAW_REVISION="41b388649b035fb66922d42d876273fe7c517398"
 	echo -e "\n==> Cloning Colorplane LibRaw (${LIBRAW_REVISION})..."
 	git clone --filter=blob:none --no-checkout "${LIBRAW_REPOSITORY}" LibRawSource
 	git -C LibRawSource checkout --detach "${LIBRAW_REVISION}"
@@ -69,6 +69,8 @@ if [ "${FORCE_LIBS:-0}" = "1" ] || [ ! -f libs/libraw.a ] || [ ! -f libs/liblcms
 	# decoder code is compiled into libraw.a regardless of the configure link probe.
 	# The jpeg symbols themselves are resolved later when Stage B links the wrapper
 	# with -s USE_LIBJPEG=1.
+	# Compile exception catches into LibRaw as well as the wrapper: tile workers
+	# must join and propagate decode failures before the input/output is recycled.
 	emconfigure ./configure \
 	  --host=wasm32-unknown-emscripten \
 	  --disable-openmp \
@@ -77,7 +79,7 @@ if [ "${FORCE_LIBS:-0}" = "1" ] || [ ! -f libs/libraw.a ] || [ ! -f libs/liblcms
 	  --disable-shared \
 	  --disable-examples \
 	  CFLAGS="-O3 -flto -ffast-math -msimd128 -pthread -DNDEBUG -DUSE_LCMS2 -DUSE_JPEG -DUSE_JPEG8 -sUSE_LIBJPEG=1 -I../includes" \
-	  CXXFLAGS="-O3 -flto -ffast-math -msimd128 -pthread -DNDEBUG -DUSE_LCMS2 -DUSE_JPEG -DUSE_JPEG8 -sUSE_LIBJPEG=1 -I../includes" \
+	  CXXFLAGS="-O3 -flto -ffast-math -msimd128 -pthread -fexceptions -DNDEBUG -DUSE_LCMS2 -DUSE_JPEG -DUSE_JPEG8 -sUSE_LIBJPEG=1 -I../includes" \
 	  LDFLAGS="-s USE_PTHREADS=1 -sUSE_LIBJPEG=1 -lpthread -L../libs/ -llcms2"
 
 	echo -e "\n==> Building LibRaw..."
@@ -95,6 +97,8 @@ fi
 # Stage B: Build the final WASM from libraw_wrapper.cpp (always runs).
 #---------------------------------------------------------------------------------
 echo -e "\n==> Building libraw.js + libraw.wasm..."
+# Independent JPEG tile readers require the reentrant archive; libraw.a keeps
+# its bit reservoir in function statics and cannot safely decode concurrently.
 emcc \
   --bind \
   -I./includes \
@@ -116,7 +120,7 @@ emcc \
   -O3 -flto -pthread \
   libraw_wrapper.cpp \
   ./libs/liblcms2.a \
-  ./libs/libraw.a \
+  ./libs/libraw_r.a \
   -o libraw.js
 
 
