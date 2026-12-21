@@ -37,10 +37,10 @@ if [ "${FORCE_LIBS:-0}" = "1" ] || [ ! -f libs/libraw_r.a ] || [ ! -f libs/liblc
 	#-------------------------------------------------------------------------------
 	# 1) Download & Prepare LibRaw
 	#-------------------------------------------------------------------------------
-	# Pin Colorplane's fork, including parallel tiled DNG decoding. Sony's
+	# Pin Colorplane's fork, including parallel DNG tiles and IIQ rows. Sony's
 	# encrypted SR2 metadata block remains opaque.
 	LIBRAW_REPOSITORY="https://github.com/colorplane/LibRaw.git"
-	LIBRAW_REVISION="41b388649b035fb66922d42d876273fe7c517398"
+	LIBRAW_REVISION="0e2bebd3ed2eb624443be380c55d1d51235be736"
 	echo -e "\n==> Cloning Colorplane LibRaw (${LIBRAW_REVISION})..."
 	git clone --filter=blob:none --no-checkout "${LIBRAW_REPOSITORY}" LibRawSource
 	git -C LibRawSource checkout --detach "${LIBRAW_REVISION}"
@@ -69,7 +69,7 @@ if [ "${FORCE_LIBS:-0}" = "1" ] || [ ! -f libs/libraw_r.a ] || [ ! -f libs/liblc
 	# decoder code is compiled into libraw.a regardless of the configure link probe.
 	# The jpeg symbols themselves are resolved later when Stage B links the wrapper
 	# with -s USE_LIBJPEG=1.
-	# Compile exception catches into LibRaw as well as the wrapper: tile workers
+	# Compile exception catches into LibRaw as well as the wrapper. Workers
 	# must join and propagate decode failures before the input/output is recycled.
 	emconfigure ./configure \
 	  --host=wasm32-unknown-emscripten \
