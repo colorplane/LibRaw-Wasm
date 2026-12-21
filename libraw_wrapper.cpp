@@ -436,6 +436,15 @@ public:
 			val colorData = val::object();
 
 			colorData.set("black",		 c.black);
+			// unpack() leaves repeating black levels and the IIQ pedestal
+			// for raw2image(). Mosaic clients need these before processing.
+			const uint64_t cells = uint64_t(c.cblack[4]) * c.cblack[5];
+			const unsigned count = 6 + (cells <= LIBRAW_CBLACK_SIZE - 6 ? unsigned(cells) : 0);
+			val cblack = val::array();
+			for (unsigned i = 0; i < count; ++i)
+				cblack.set(i, c.cblack[i]);
+			colorData.set("cblack", cblack);
+			colorData.set("phase_one_black", c.phase_one_data.t_black);
 			colorData.set("data_maximum",  c.data_maximum);
 			colorData.set("maximum",	   c.maximum);
 			colorData.set("fmaximum",	  c.fmaximum);

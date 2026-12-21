@@ -75,6 +75,7 @@ try {
           [254,4,[0]],[256,4,[width]],[257,4,[height]],[258,3,[16]],[259,3,[7]],[262,3,[32803]],
           [277,3,[1]],[322,4,[256]],[323,4,[256]],[324,4,tiles.map(()=>0)],[325,4,tiles.map(t=>t.length)],
           [33421,3,[2,2]],[33422,1,[0,1,1,2]],[50706,1,[1,4,0,0]],[50707,1,[1,3,0,0]],
+          [50713,3,[2,2]],[50714,3,[512,512,512,512]],
           [50717,4,[65535]],[50778,3,[21]],
           [50721,10,[1,1,0,1,0,1,0,1,1,1,0,1,0,1,0,1,1,1]]
         ];
@@ -127,6 +128,9 @@ try {
             const f=fixtures[i];
             await raw.open(f.bytes.slice());
             const sensor=await raw.rawImageData();
+            const {color_data:color}=await raw.metadata(true);
+            check(color.cblack.join(',')==='0,0,0,0,2,2,512,512,512,512','DNG repeat black levels');
+            check(color.black===0 && color.phase_one_black===0,'Separate scalar and IIQ black levels');
             check(sensor.raw_width===f.width && sensor.raw_height===f.height,'Sensor dimensions');
             for(let y=0;y<f.height;y++)for(let x=0;x<f.width;x++) {
               const expected=f.curve?(sample(x,y)*7)&65535:sample(x,y);

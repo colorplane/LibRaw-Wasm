@@ -204,6 +204,10 @@ export interface DngLevels {
 /** Color data from `imgdata.color` (present with full metadata). */
 export interface ColorData {
   black: number;
+  /** Four channel offsets, repeat rows and columns, then the active row-major pattern. */
+  cblack: number[];
+  /** IIQ pedestal subtracted by LibRaw during raw2image, still present after unpack. */
+  phase_one_black: number;
   data_maximum: number;
   maximum: number;
   fmaximum: number;
