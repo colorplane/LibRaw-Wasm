@@ -58,9 +58,9 @@ try {
       for(let i=0;i<width*height;i++) view.setUint16(offset+i*2,(i*2027+Math.floor(i/width)*37)&65535,true);
       return bytes;
     };
-    const reference = (sensor, metadata, preview) => {
+    const reference = (sensor, metadata, preview, step = 1) => {
       const w=preview.preview_width, h=preview.preview_height;
-      for(let y=0;y<h;y++) for(let x=0;x<w;x++) {
+      for(let y=0;y<h;y++) for(let x=0;x<w;x+=step) {
         const left=Math.floor(x*sensor.raw_width/w), top=Math.floor(y*sensor.raw_height/h);
         const right=Math.min(Math.max(left+1,Math.floor((x+1)*sensor.raw_width/w)),left+2);
         const bottom=Math.min(Math.max(top+1,Math.floor((y+1)*sensor.raw_height/h)),top+2);
@@ -113,6 +113,19 @@ try {
             assert(preview.timings.preparationThreads===expectedThreads,`Expected ${expectedThreads} threads, got ${preview.timings.preparationThreads}`);
             results.push({cores,width,height,size,threads:preview.timings.preparationThreads});
           }
+        }
+        // Cross the 32 MiB scratch limit with both an exact Bayer reduction
+        // and a nonintegral one. Check every row, including the final short band.
+        if (cores === 3) {
+          await raw.open(dng(4130,4090,[0,1,1,2]));
+          const metadata=await raw.metadata(true), sensor=await raw.rawImageData();
+          for(const size of [2065,2064]) {
+            const preview=await raw.rawImagePreview(size);
+            assert(preview.data.byteLength>32*1024*1024,'Expected multiple preview bands');
+            reference(sensor,metadata,preview,43);
+          }
+          const intact=await raw.rawImageData();
+          assert(intact.data.every((v,i)=>v===sensor.data[i]),'Preview modified sensor pixels');
         }
       } finally { raw.dispose(); urls.forEach(url=>URL.revokeObjectURL(url)); globalThis.Worker=NativeWorker; }
     }

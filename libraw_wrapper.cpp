@@ -1581,10 +1581,17 @@ public:
 			1u,
 			static_cast<unsigned>(std::ceil(static_cast<double>(sizes.raw_height) * scale))
 		);
-		std::vector<uint16_t> preview(
-			static_cast<size_t>(previewWidth) * static_cast<size_t>(previewHeight) * 4u,
-			0
-		);
+		// A 150 MP Bayer preview otherwise needs another 308 MB in the
+		// shared WASM heap alongside the sensor and the JS transfer buffer.
+		// Every channel is written, so scratch rows need no zero-fill.
+		const size_t rowSamples = size_t(previewWidth) * 4;
+		constexpr size_t scratchBytes = 32 * 1024 * 1024;
+		const unsigned bandRows = std::min(previewHeight,
+			std::max(1u, unsigned(scratchBytes / (rowSamples * sizeof(uint16_t)))));
+		std::unique_ptr<uint16_t[]> preview(new uint16_t[rowSamples * bandRows]);
+		const auto allocationStart = emscripten_get_now();
+		val pixels = val::global("Uint16Array").new_(rowSamples * previewHeight);
+		double previewCopyMs = emscripten_get_now() - allocationStart;
 		std::vector<unsigned> sourceLefts(previewWidth);
 		std::vector<unsigned> sourceRights(previewWidth);
 		std::vector<unsigned> sourceTops(previewHeight);
@@ -1629,9 +1636,10 @@ public:
 			}
 			bayerHalf = counts[0] == 1 && counts[1] == 2 && counts[2] == 1;
 		}
-		const unsigned preparationThreads = libraw_parallel_rows(
-			previewHeight, preview.size() * sizeof(uint16_t),
-			[&](unsigned first, unsigned last) {
+		unsigned bandTop = 0;
+		const auto prepareRows = [&](unsigned first, unsigned last) {
+		first += bandTop;
+		last += bandTop;
 		if (bayerHalf) {
 			for (unsigned y = first; y < last; ++y) {
 				const auto *row0 = reinterpret_cast<const uint16_t *>(
@@ -1639,7 +1647,7 @@ public:
 				const auto *row1 = reinterpret_cast<const uint16_t *>(
 					reinterpret_cast<const uint8_t *>(row0) + sourceRowBytes);
 				const unsigned *indices = channelIndices[y & 3];
-				uint16_t *output = preview.data() + size_t(y) * previewWidth * 4;
+				uint16_t *output = preview.get() + size_t(y - bandTop) * rowSamples;
 				for (unsigned x = 0; x < previewWidth; ++x, output += 4) {
 					const unsigned values[4] = {row0[x * 2], row0[x * 2 + 1], row1[x * 2], row1[x * 2 + 1]};
 					output[0] = values[indices[0]];
@@ -1703,7 +1711,7 @@ public:
 					? static_cast<uint16_t>(monoSum / monoCount)
 					: 0;
 				const size_t outputOffset =
-					(static_cast<size_t>(previewY) * previewWidth + previewX) * 4u;
+					size_t(previewY - bandTop) * rowSamples + size_t(previewX) * 4u;
 				for (int channel = 0; channel < 3; ++channel) {
 					preview[outputOffset + channel] = channelCounts[channel]
 						? static_cast<uint16_t>(channelSums[channel] / channelCounts[channel])
@@ -1713,8 +1721,19 @@ public:
 			}
 		}
 
-		});
-		const double preparationMs = emscripten_get_now() - preparationStart;
+		};
+		unsigned preparationThreads = 1;
+		for (; bandTop < previewHeight; bandTop += bandRows) {
+			const unsigned count = std::min(bandRows, previewHeight - bandTop);
+			const size_t samples = rowSamples * count;
+			preparationThreads = std::max(preparationThreads,
+				libraw_parallel_rows(count, samples * sizeof(uint16_t), prepareRows));
+			// Only the owner touches JS, after all row writers have joined.
+			const double copyStart = emscripten_get_now();
+			pixels.call<void>("set", val(typed_memory_view(samples, preview.get())), rowSamples * bandTop);
+			previewCopyMs += emscripten_get_now() - copyStart;
+		}
+		const double preparationMs = emscripten_get_now() - preparationStart - previewCopyMs;
 
 		val resultObj = val::object();
 		resultObj.set("raw_height", sizes.raw_height);
@@ -1726,20 +1745,12 @@ public:
 		resultObj.set("raw_pitch", static_cast<unsigned>(sourceRowBytes));
 		resultObj.set("preview_width", previewWidth);
 		resultObj.set("preview_height", previewHeight);
-		const double copyStart = emscripten_get_now();
-		resultObj.set(
-			"data",
-			toJSTypedArray(
-				16,
-				preview.size() * sizeof(uint16_t),
-				reinterpret_cast<uint8_t*>(preview.data())
-			)
-		);
+		resultObj.set("data", pixels);
 		val timings = val::object();
 		timings.set("unpackMs", unpackMs);
 		timings.set("preparationMs", preparationMs);
 		timings.set("preparationThreads", preparationThreads);
-		timings.set("previewCopyMs", emscripten_get_now() - copyStart);
+		timings.set("previewCopyMs", previewCopyMs);
 		resultObj.set("timings", timings);
 
 		return resultObj;
