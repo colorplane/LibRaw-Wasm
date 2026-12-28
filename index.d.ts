@@ -731,6 +731,28 @@ export interface RawSensorPreviewData {
 }
 
 /**
+ * Shadow-color correction for `rawImageBalancedPreview()`: integer levels and
+ * offsets in sensor units, and an area in overview pixels.
+ */
+export interface MosaicChromaPlan {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  black: number;
+  white: number;
+  /** Fill green-only X-Trans cells. X-Trans plans have no channel offsets. */
+  xtrans: boolean;
+  /** Standard deviation of the shadow noise, or 0 to leave noise alone. */
+  noise: number;
+  redGain: number;
+  blueGain: number;
+  redOffset: number;
+  greenOffset: number;
+  blueOffset: number;
+}
+
+/**
  * Thumbnail image data returned by `thumbnailData()`.
  */
 export interface ThumbnailImageData {
@@ -827,7 +849,10 @@ export default class LibRaw {
   open(bytes: BufferSource, settings?: LibRawSettings): Promise<void>;
   /** Initialize the worker and WASM without opening a file. */
   warmup(): Promise<void>;
-  /** Read a Blob inside the worker; returned timings exclude worker queue wait. */
+  /**
+   * Read a Blob inside the worker; returned timings exclude worker queue wait.
+   * Calls run in the order they are made, so others can follow without waiting.
+   */
   openBlob(blob: Blob, settings?: LibRawSettings): Promise<{fileReadMs: number; openMs: number}>;
 
   /**
@@ -886,6 +911,22 @@ export default class LibRaw {
    * `rawImageData()` call suitable for on-demand exact-pixel viewing.
    */
   rawImagePreview(maxDimension?: number): Promise<RawSensorPreviewData | undefined>;
+
+  /**
+   * Fetch the same overview at half the sensor's width and height. The size
+   * comes from the opened file, so this can be queued together with `openBlob()`.
+   *
+   * `maxDimension` bounds the longer side when it is not 0. With `shared`, the
+   * samples are in a SharedArrayBuffer that other workers can read without a copy.
+   */
+  rawImageHalfPreview(options?: {maxDimension?: number; shared?: boolean}):
+    Promise<(RawSensorPreviewData & {max_dimension: number}) | undefined>;
+
+  /**
+   * Fetch `rawImagePreview()` after Colorplane's shadow-color correction, run on
+   * the decoder's threads.
+   */
+  rawImageBalancedPreview(maxDimension: number, plan: MosaicChromaPlan): Promise<RawSensorPreviewData | undefined>;
 
   /**
    * Fetch the embedded thumbnail preview, when available.

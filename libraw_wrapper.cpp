@@ -1,3 +1,4 @@
+#include <atomic>
 #include <vector>
 #include <string>
 #include <stdexcept>
@@ -11,6 +12,7 @@
 #include <emscripten/bind.h>
 #include <emscripten/emscripten.h>
 #include <emscripten/threading.h>
+#include <wasm_simd128.h>
 
 // LibRaw includes
 #include "libraw/libraw.h"
@@ -239,6 +241,222 @@ private:
 		return waitForCompletion();
 	}
 };
+
+// Runs an operation over rows in small blocks. Cores differ in speed and are
+// shared with the browser, so equal bands would all wait for the slowest one.
+template <typename Operation>
+unsigned parallelBlocks(unsigned rows, size_t bytes, const Operation &operation) {
+	constexpr unsigned blockRows = 16;
+	std::atomic<unsigned> next{0};
+	return libraw_parallel_rows(rows, bytes, [&](unsigned, unsigned) {
+		for (unsigned first; (first = next.fetch_add(blockRows)) < rows;) {
+			operation(first, std::min(rows, first + blockRows));
+		}
+	});
+}
+
+// Four interleaved samples of the reduced mosaic: red, green, blue, mono.
+constexpr unsigned MOSAIC_CHANNELS = 4;
+
+// An exact half-size X-Trans mosaic repeats every three output cells, because
+// the filter array repeats every six photosites. Each channel averages one to
+// three of the cell's four photosites; mono, and a channel the cell does not
+// contain, average all four.
+struct XtransHalfCell {
+	v128_t masks[4];
+	v128_t counts;
+};
+
+void xtransHalfCell(const char (&pattern)[6][6], unsigned row, unsigned column, XtransHalfCell &cell) {
+	int32_t masks[4][4] = {};
+	float counts[4] = {};
+	for (unsigned channel = 0; channel < 4; ++channel) {
+		for (unsigned site = 0; site < 4; ++site) {
+			const bool used = channel == 3 ||
+				unsigned(pattern[row * 2 + site / 2][column * 2 + (site & 1)]) == channel;
+			masks[site][channel] = used ? -1 : 0;
+			counts[channel] += used;
+		}
+	}
+	for (unsigned channel = 0; channel < 3; ++channel) {
+		if (counts[channel]) continue;
+		counts[channel] = 4;
+		for (auto &mask : masks) mask[channel] = -1;
+	}
+	for (unsigned site = 0; site < 4; ++site) cell.masks[site] = wasm_v128_load(masks[site]);
+	cell.counts = wasm_v128_load(counts);
+}
+
+inline v128_t xtransHalfPixel(const XtransHalfCell &cell, const uint16_t *row0, const uint16_t *row1) {
+	const v128_t sum = wasm_i32x4_add(
+		wasm_i32x4_add(wasm_v128_and(wasm_i32x4_splat(row0[0]), cell.masks[0]),
+			wasm_v128_and(wasm_i32x4_splat(row0[1]), cell.masks[1])),
+		wasm_i32x4_add(wasm_v128_and(wasm_i32x4_splat(row1[0]), cell.masks[2]),
+			wasm_v128_and(wasm_i32x4_splat(row1[1]), cell.masks[3])));
+	// The sums stay below 2^18, so a float quotient truncates like integers.
+	return wasm_u32x4_trunc_sat_f32x4(wasm_f32x4_div(wasm_f32x4_convert_i32x4(sum), cell.counts));
+}
+
+void xtransHalfRow(const XtransHalfCell (&cells)[3], const uint16_t *row0, const uint16_t *row1,
+	unsigned width, uint16_t *output) {
+	unsigned x = 0;
+	for (; x + 6 <= width; x += 6, row0 += 12, row1 += 12, output += 24) {
+		for (unsigned pair = 0; pair < 3; ++pair) {
+			const unsigned i = pair * 2;
+			wasm_v128_store(output + i * 4, wasm_u16x8_narrow_i32x4(
+				xtransHalfPixel(cells[i % 3], row0 + i * 2, row1 + i * 2),
+				xtransHalfPixel(cells[(i + 1) % 3], row0 + i * 2 + 2, row1 + i * 2 + 2)));
+		}
+	}
+	for (; x < width; ++x, row0 += 2, row1 += 2, output += 4) {
+		const v128_t pixel = xtransHalfPixel(cells[x % 3], row0, row1);
+		wasm_v128_store64_lane(output, wasm_u16x8_narrow_i32x4(pixel, pixel), 0);
+	}
+}
+
+// The caller's shadow-color correction. Its reference implementation is
+// rawMosaicColorRow() in Colorplane's rawMosaicChroma.ts: both must return the
+// same samples, so keep every floating-point operation in the same order.
+// Only Bayer plans carry per-channel offsets.
+struct MosaicChromaPlan {
+	int left, top, right, bottom;
+	int black, white;
+	bool xtrans;
+	double noise, redGain, blueGain;
+	int offsets[3];
+	int radius;
+};
+
+// Math.round(), including its result just below one half.
+inline double roundLikeJs(double value) {
+	const double up = std::ceil(value);
+	return up - 0.5 > value ? up - 1 : up;
+}
+
+inline uint16_t chromaSample(double value, int white) {
+	return uint16_t(roundLikeJs(std::min(double(white), std::max(0.0, value))));
+}
+
+inline bool xtransGreenOnly(const uint16_t *pixel) {
+	return pixel[0] == pixel[1] && pixel[2] == pixel[1] && pixel[3] == pixel[1];
+}
+
+void fillXtransGreenCell(const uint16_t *pixel, ptrdiff_t stride, int x, int y,
+	const MosaicChromaPlan &plan, uint16_t *output) {
+	const int g = pixel[1], black = plan.black;
+	double red = 0, green = 0, blue = 0;
+	for (int dy = -1; dy <= 1; ++dy) {
+		if (y + dy < plan.top || y + dy >= plan.bottom) continue;
+		for (int dx = -1; dx <= 1; ++dx) {
+			if (x + dx < plan.left || x + dx >= plan.right || (!dx && !dy)) continue;
+			const uint16_t *near = pixel + (dy * stride + dx) * ptrdiff_t(MOSAIC_CHANNELS);
+			const double weight = 1 / (1 + double(std::abs(int(near[1]) - g)) / (g - black));
+			red += weight * (int(near[0]) - black);
+			green += weight * (int(near[1]) - black);
+			blue += weight * (int(near[2]) - black);
+		}
+	}
+	if (green > 0) {
+		const double scale = (g - black) / green;
+		output[0] = chromaSample(black + std::max(0.0, red * scale), plan.white);
+		output[2] = chromaSample(black + std::max(0.0, blue * scale), plan.white);
+	}
+}
+
+// Sums the red, green and blue samples, and the number, of the neighbors whose
+// green sample lies within the noise of this pixel's.
+inline void similarNeighbors(const uint16_t *pixel, ptrdiff_t stride, int limit, int firstRow, int lastRow,
+	int firstColumn, int lastColumn, bool xtrans, int (&sums)[4]) {
+	const int low = std::max(0, pixel[1] - limit);
+	const int span = std::min(65535, pixel[1] + limit) - low;
+	if (!xtrans && firstColumn == -2 && lastColumn == 2) {
+		// Loaded, not constant: the engine then keeps the table in a register.
+		alignas(16) static const uint8_t greenLanes[16] = {2, 3, 2, 3, 2, 3, 2, 3, 10, 11, 10, 11, 10, 11, 10, 11};
+		const v128_t greens = wasm_v128_load(greenLanes);
+		const v128_t lows = wasm_u16x8_splat(uint16_t(low)), spans = wasm_u16x8_splat(uint16_t(span));
+		const auto similar = [&](v128_t samples) {
+			return wasm_u16x8_le(wasm_i16x8_sub(wasm_i8x16_swizzle(samples, greens), lows), spans);
+		};
+		v128_t total = wasm_i32x4_splat(0), matches = total;
+		for (int dy = firstRow; dy <= lastRow; ++dy) {
+			const uint16_t *near = pixel + (dy * stride - 2) * ptrdiff_t(MOSAIC_CHANNELS);
+			// Five pixels: two pairs, and the last one in the lower half.
+			v128_t first = wasm_v128_load(near), second = wasm_v128_load(near + 8);
+			v128_t last = wasm_v128_load64_zero(near + 16);
+			const v128_t keepFirst = similar(first), keepSecond = similar(second), keepLast = similar(last);
+			first = wasm_v128_and(first, keepFirst);
+			second = wasm_v128_and(second, keepSecond);
+			last = wasm_v128_and(last, keepLast);
+			total = wasm_i32x4_add(wasm_i32x4_add(total, wasm_u32x4_extend_low_u16x8(last)), wasm_i32x4_add(
+				wasm_i32x4_add(wasm_u32x4_extend_low_u16x8(first), wasm_u32x4_extend_high_u16x8(first)),
+				wasm_i32x4_add(wasm_u32x4_extend_low_u16x8(second), wasm_u32x4_extend_high_u16x8(second))));
+			// A match is -1 in every lane. Lane 0 counts columns 1, 3 and 5; lane 4 counts 2 and 4.
+			matches = wasm_i16x8_add(matches, wasm_i16x8_add(wasm_i16x8_add(keepFirst, keepSecond),
+				wasm_i64x2_replace_lane(keepLast, 1, 0)));
+		}
+		wasm_v128_store(sums, total);
+		sums[3] = -(wasm_i16x8_extract_lane(matches, 0) + wasm_i16x8_extract_lane(matches, 4));
+		return;
+	}
+	std::fill(std::begin(sums), std::end(sums), 0);
+	for (int dy = firstRow; dy <= lastRow; ++dy) {
+		for (int dx = firstColumn; dx <= lastColumn; ++dx) {
+			const uint16_t *near = pixel + (dy * stride + dx) * ptrdiff_t(MOSAIC_CHANNELS);
+			if (unsigned(near[1] - low) > unsigned(span) || (xtrans && xtransGreenOnly(near))) continue;
+			for (unsigned channel = 0; channel < 3; ++channel) sums[channel] += near[channel];
+			++sums[3];
+		}
+	}
+}
+
+// `source` points at the first sample of row `y` of the untouched mosaic, with
+// `radius` valid rows around it inside the plan's area.
+void correctMosaicChroma(const uint16_t *source, ptrdiff_t stride, int y,
+	const MosaicChromaPlan &plan, uint16_t *output) {
+	std::memcpy(output, source, size_t(stride) * MOSAIC_CHANNELS * sizeof(uint16_t));
+	if (y < plan.top || y >= plan.bottom) return;
+	const int black = plan.black, white = plan.white;
+	const double noise = plan.noise, redGain = plan.redGain, blueGain = plan.blueGain;
+	const int redOffset = plan.offsets[0], greenOffset = plan.offsets[1], blueOffset = plan.offsets[2];
+	const bool offsets = redOffset || greenOffset || blueOffset;
+	const int firstRow = std::max(plan.top - y, -2), lastRow = std::min(plan.bottom - 1 - y, 2);
+	for (int x = plan.left; x < plan.right; ++x) {
+		const uint16_t *pixel = source + size_t(x) * MOSAIC_CHANNELS;
+		uint16_t *result = output + size_t(x) * MOSAIC_CHANNELS;
+		if (offsets) for (unsigned channel = 0; channel < 3; ++channel) {
+			if (pixel[channel] < white) result[channel] = uint16_t(std::max(0, pixel[channel] - plan.offsets[channel]));
+		}
+		if (plan.xtrans && xtransGreenOnly(pixel) && pixel[1] > black && pixel[1] < white) {
+			fillXtransGreenCell(pixel, stride, x, y, plan, result);
+			continue;
+		}
+		if (!(noise > 0) || pixel[0] >= white || pixel[1] >= white || pixel[2] >= white) continue;
+		const int r = pixel[0] - redOffset, g = pixel[1] - greenOffset, b = pixel[2] - blueOffset;
+		const double level = ((r - black) * redGain + 2 * (g - black) + (b - black) * blueGain) / 4;
+		if (level >= 20 * noise) continue;
+		const double signal = std::max(0.0, level);
+		int sums[4];
+		// Samples are integers, so the integer part of the limit is enough.
+		similarNeighbors(pixel, stride, int(std::min(65535.0, 4 * noise + signal * .5)), firstRow, lastRow,
+			std::max(plan.left - x, -2), std::min(plan.right - 1 - x, 2), plan.xtrans, sums);
+		const int count = sums[3];
+		if (!count) continue;
+		const double red = sums[0] - count * (redOffset + black);
+		const double green = sums[1] - count * (greenOffset + black);
+		const double blue = sums[2] - count * (blueOffset + black);
+		const double mean = (red * redGain + 2 * green + blue * blueGain) / (4 * count);
+		const double spread = std::max(std::abs(red * redGain - green), std::abs(blue * blueGain - green)) / count;
+		const double confidence = std::min(1.0, std::min(std::max(0.0, mean / noise),
+			std::max(mean / (6 * noise), spread / (3 * noise))));
+		const double scale = mean > 0 ? confidence * signal / (mean * count) : 0;
+		const double gray = (1 - confidence) * signal;
+		const double t = std::min(1.0, std::max(0.0, (level / noise - 4) / 16));
+		const double blend = 1 - t * t * (3 - 2 * t);
+		result[0] = chromaSample(r + blend * (black + red * scale + gray / redGain - r), white);
+		result[1] = chromaSample(g + blend * (black + green * scale + gray - g), white);
+		result[2] = chromaSample(b + blend * (black + blue * scale + gray / blueGain - b), white);
+	}
+}
 }
 
 class WASMLibRaw {
@@ -273,12 +491,32 @@ public:
 		const double copyStart = emscripten_get_now();
 		copyInputToNativeBuffer(jsBuffer);
 		inputCopyMs = emscripten_get_now() - copyStart;
-		const double identifyStart = emscripten_get_now();
-		int ret = processor_->open_buffer(buffer.get(), bufferSize);
-		identifyMs = emscripten_get_now() - identifyStart;
-		if (ret != LIBRAW_SUCCESS) {
-			throw std::runtime_error("LibRaw: open_buffer() failed with code " + std::to_string(ret));
+		openNativeBuffer();
+	}
+
+	// Returns the native input buffer for the caller to fill before openInput().
+	val allocateInput(unsigned size) {
+		if (!processor_) {
+			throw std::runtime_error("LibRaw not initialized");
 		}
+		resetIncrementalInput();
+		isUnpacked = false;
+		isProcessed = false;
+		inputCopyMs = 0;
+		// If reading fails, queued calls must find no trace of the previous file.
+		processor_->recycle();
+		buffer.reset();
+		bufferSize = size;
+		buffer.reset(new uint8_t[size]);
+		return val(typed_memory_view(bufferSize, buffer.get()));
+	}
+
+	void openInput(val settings) {
+		if (!processor_ || !buffer) {
+			throw std::runtime_error("LibRaw input was not allocated");
+		}
+		applySettings(settings);
+		openNativeBuffer();
 	}
 
 	val beginIncrementalInput(unsigned capacity, unsigned expectedSize, val settings) {
@@ -1547,6 +1785,47 @@ public:
 	// and monochrome samples. The full mosaic remains owned by this worker, so a
 	// later rawImageData() call only needs to copy the already-unpacked plane.
 	val rawImagePreview(unsigned maxDimension) {
+		return mosaicPreview(maxDimension, false, nullptr);
+	}
+
+	// The mosaic at half the sensor's width and height. The size comes from the
+	// opened file, so callers can queue this request together with open().
+	// `limit` bounds the longer side when it is not zero.
+	val rawImageHalfPreview(unsigned limit, bool shared) {
+		if (!processor_) return val::undefined();
+		const auto &sizes = processor_->imgdata.sizes;
+		const unsigned longest = std::max(sizes.raw_width, sizes.raw_height);
+		const unsigned half = longest ? (longest + 1) / 2 : 2048;
+		const unsigned maxDimension = limit ? std::min(limit, half) : half;
+		val preview = mosaicPreview(maxDimension, shared, nullptr);
+		// The size to give rawImagePreview() for the same mosaic.
+		if (!preview.isUndefined()) preview.set("max_dimension", maxDimension);
+		return preview;
+	}
+
+	// The same mosaic as rawImagePreview(), after the caller's shadow-color plan.
+	val rawImageBalancedPreview(unsigned maxDimension, const val &settings) {
+		if (!processor_) return val::undefined();
+		MosaicChromaPlan plan;
+		plan.left = settings["left"].as<int>();
+		plan.top = settings["top"].as<int>();
+		plan.right = plan.left + settings["width"].as<int>();
+		plan.bottom = plan.top + settings["height"].as<int>();
+		plan.black = settings["black"].as<int>();
+		plan.white = settings["white"].as<int>();
+		plan.xtrans = settings["xtrans"].as<bool>();
+		plan.noise = settings["noise"].as<double>();
+		plan.redGain = settings["redGain"].as<double>();
+		plan.blueGain = settings["blueGain"].as<double>();
+		plan.offsets[0] = settings["redOffset"].as<int>();
+		plan.offsets[1] = settings["greenOffset"].as<int>();
+		plan.offsets[2] = settings["blueOffset"].as<int>();
+		plan.radius = plan.noise > 0 ? 2 : plan.xtrans ? 1 : 0;
+		return mosaicPreview(maxDimension, false, &plan);
+	}
+
+private:
+	val mosaicPreview(unsigned maxDimension, bool shared, const MosaicChromaPlan *plan) {
 		if (!processor_) {
 			return val::undefined();
 		}
@@ -1584,13 +1863,24 @@ public:
 		// A 150 MP Bayer preview otherwise needs another 308 MB in the
 		// shared WASM heap alongside the sensor and the JS transfer buffer.
 		// Every channel is written, so scratch rows need no zero-fill.
-		const size_t rowSamples = size_t(previewWidth) * 4;
+		const size_t rowSamples = size_t(previewWidth) * MOSAIC_CHANNELS;
+		if (plan && (plan->left < 0 || plan->top < 0 || plan->left > plan->right || plan->top > plan->bottom ||
+				plan->right > int(previewWidth) || plan->bottom > int(previewHeight))) {
+			throw std::runtime_error("LibRaw: the color plan does not fit the mosaic");
+		}
+		// Corrected rows read their neighbors, so they need a second buffer.
 		constexpr size_t scratchBytes = 32 * 1024 * 1024;
+		const unsigned overlap = plan ? unsigned(plan->radius) : 0;
 		const unsigned bandRows = std::min(previewHeight,
-			std::max(1u, unsigned(scratchBytes / (rowSamples * sizeof(uint16_t)))));
-		std::unique_ptr<uint16_t[]> preview(new uint16_t[rowSamples * bandRows]);
+			std::max(1u, unsigned(scratchBytes / (plan ? 2 : 1) / (rowSamples * sizeof(uint16_t)))));
+		std::unique_ptr<uint16_t[]> preview(new uint16_t[rowSamples * (bandRows + 2 * overlap)]);
+		std::unique_ptr<uint16_t[]> corrected(plan ? new uint16_t[rowSamples * bandRows] : nullptr);
 		const auto allocationStart = emscripten_get_now();
-		val pixels = val::global("Uint16Array").new_(rowSamples * previewHeight);
+		// Readers can develop a shared result without copying it first.
+		val pixels = shared
+			? val::global("Uint16Array").new_(val::global("SharedArrayBuffer").new_(
+				double(rowSamples * previewHeight * sizeof(uint16_t))))
+			: val::global("Uint16Array").new_(rowSamples * previewHeight);
 		double previewCopyMs = emscripten_get_now() - allocationStart;
 		std::vector<unsigned> sourceLefts(previewWidth);
 		std::vector<unsigned> sourceRights(previewWidth);
@@ -1636,6 +1926,12 @@ public:
 			}
 			bayerHalf = counts[0] == 1 && counts[1] == 2 && counts[2] == 1;
 		}
+		const bool xtransHalf = filters == 9 &&
+			previewWidth * 2 == sizes.raw_width && previewHeight * 2 == sizes.raw_height;
+		XtransHalfCell xtransCells[3][3];
+		for (unsigned cell = 0; xtransHalf && cell < 9; ++cell) {
+			xtransHalfCell(processor_->imgdata.idata.xtrans, cell / 3, cell % 3, xtransCells[cell / 3][cell % 3]);
+		}
 		unsigned bandTop = 0;
 		const auto prepareRows = [&](unsigned first, unsigned last) {
 		first += bandTop;
@@ -1655,6 +1951,17 @@ public:
 					output[2] = values[indices[2]];
 					output[3] = (values[0] + values[1] + values[2] + values[3]) / 4;
 				}
+			}
+			return;
+		}
+		if (xtransHalf) {
+			for (unsigned y = first; y < last; ++y) {
+				const auto *row0 = reinterpret_cast<const uint16_t *>(
+					reinterpret_cast<const uint8_t *>(raw.raw_image) + size_t(y * 2) * sourceRowBytes);
+				const auto *row1 = reinterpret_cast<const uint16_t *>(
+					reinterpret_cast<const uint8_t *>(row0) + sourceRowBytes);
+				xtransHalfRow(xtransCells[y % 3], row0, row1, previewWidth,
+					preview.get() + size_t(y - bandTop) * rowSamples);
 			}
 			return;
 		}
@@ -1723,14 +2030,24 @@ public:
 
 		};
 		unsigned preparationThreads = 1;
-		for (; bandTop < previewHeight; bandTop += bandRows) {
-			const unsigned count = std::min(bandRows, previewHeight - bandTop);
-			const size_t samples = rowSamples * count;
+		for (unsigned outputTop = 0; outputTop < previewHeight; outputTop += bandRows) {
+			const unsigned count = std::min(bandRows, previewHeight - outputTop);
+			bandTop = outputTop - std::min(outputTop, overlap);
+			const unsigned preparedRows = std::min(previewHeight, outputTop + count + overlap) - bandTop;
 			preparationThreads = std::max(preparationThreads,
-				libraw_parallel_rows(count, samples * sizeof(uint16_t), prepareRows));
+				parallelBlocks(preparedRows, rowSamples * preparedRows * sizeof(uint16_t), prepareRows));
+			const size_t samples = rowSamples * count;
+			if (plan) parallelBlocks(count, samples * sizeof(uint16_t), [&](unsigned first, unsigned last) {
+				for (unsigned row = first; row < last; ++row) {
+					const unsigned y = outputTop + row;
+					correctMosaicChroma(preview.get() + size_t(y - bandTop) * rowSamples, previewWidth, int(y),
+						*plan, corrected.get() + size_t(row) * rowSamples);
+				}
+			});
 			// Only the owner touches JS, after all row writers have joined.
 			const double copyStart = emscripten_get_now();
-			pixels.call<void>("set", val(typed_memory_view(samples, preview.get())), rowSamples * bandTop);
+			pixels.call<void>("set", val(typed_memory_view(samples, plan ? corrected.get() : preview.get())),
+				rowSamples * outputTop);
 			previewCopyMs += emscripten_get_now() - copyStart;
 		}
 		const double preparationMs = emscripten_get_now() - preparationStart - previewCopyMs;
@@ -1756,7 +2073,6 @@ public:
 		return resultObj;
 	}
 
-private:
 	LibRaw* processor_ = nullptr;
 	std::unique_ptr<uint8_t[]> buffer;
 	size_t bufferSize = 0;
@@ -1769,6 +2085,15 @@ private:
 	bool isProcessed = false;
 	double inputCopyMs = 0;
 	double identifyMs = 0;
+
+	void openNativeBuffer() {
+		const double identifyStart = emscripten_get_now();
+		int ret = processor_->open_buffer(buffer.get(), bufferSize);
+		identifyMs = emscripten_get_now() - identifyStart;
+		if (ret != LIBRAW_SUCCESS) {
+			throw std::runtime_error("LibRaw: open_buffer() failed with code " + std::to_string(ret));
+		}
+	}
 
 	void ensureUnpacked() {
 		if (isUnpacked) return;
@@ -2141,6 +2466,8 @@ EMSCRIPTEN_BINDINGS(libraw_module) {
 	class_<WASMLibRaw>("LibRaw")
 		.constructor<>()
 		.function("open", &WASMLibRaw::open)
+		.function("allocateInput", &WASMLibRaw::allocateInput)
+		.function("openInput", &WASMLibRaw::openInput)
 		.function("beginIncrementalInput", &WASMLibRaw::beginIncrementalInput)
 		.function("openIncrementalInput", &WASMLibRaw::openIncrementalInput)
 		.function("resetIncrementalInput", &WASMLibRaw::resetIncrementalInput)
@@ -2150,5 +2477,7 @@ EMSCRIPTEN_BINDINGS(libraw_module) {
 		.function("renderPreview", &WASMLibRaw::renderPreview)
         .function("rawImageData", &WASMLibRaw::rawImageData)
 		.function("rawImagePreview", &WASMLibRaw::rawImagePreview)
+		.function("rawImageHalfPreview", &WASMLibRaw::rawImageHalfPreview)
+		.function("rawImageBalancedPreview", &WASMLibRaw::rawImageBalancedPreview)
 		.function("thumbnailData", &WASMLibRaw::thumbnailData);
 }

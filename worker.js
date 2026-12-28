@@ -21,8 +21,31 @@ function isTypedArray(obj) {
 	return ArrayBuffer.isView(obj) && !(obj instanceof DataView);
 }
 
-self.onmessage = async (event) => {
-	const {id, fn, args} = event.data;
+// A browser delivers each Blob read through one pipe. Reading quarters side by
+// side takes about half the time, and needs no more memory than one read.
+async function readBlobIntoHeap(blob) {
+	const {size} = blob;
+	const target = raw.allocateInput(size);
+	const partSize = Math.max(1024 * 1024, Math.ceil(size / 4));
+	const parts = [];
+	for (let start = 0; start < size; start += partSize) {
+		parts.push(blob.slice(start, Math.min(size, start + partSize)).arrayBuffer()
+			.then(part => target.set(new Uint8Array(part), start)));
+	}
+	// Wait for every part even after a failure: a late one must not write into
+	// memory that the next file has reused.
+	const failed = (await Promise.allSettled(parts)).find(({status}) => status === 'rejected');
+	if (failed) throw failed.reason;
+}
+
+// Calls run in the order they arrive. The client can queue the next ones
+// without waiting for a reply to pass through a busy page.
+let queue = Promise.resolve();
+self.onmessage = event => {
+	queue = queue.then(() => runCall(event.data));
+};
+
+async function runCall({id, fn, args}) {
 	try {
 		await ready;
 		if (fn === 'openIncrementalInput') {
@@ -37,10 +60,10 @@ self.onmessage = async (event) => {
 			out = true;
 		} else if (fn === 'openBlob') {
 			const readStart = performance.now();
-			const bytes = new Uint8Array(await args[0].arrayBuffer());
+			await readBlobIntoHeap(args[0]);
 			const fileReadMs = performance.now() - readStart;
 			const openStart = performance.now();
-			raw.open(bytes, args[1]);
+			raw.openInput(args[1]);
 			out = {fileReadMs, openMs: performance.now() - openStart};
 		} else {
 			out = raw[fn](...args);
@@ -52,11 +75,12 @@ self.onmessage = async (event) => {
 		const transferList = [];
 		for (const key in out) {
 			const value = out[key];
-			if (isTypedArray(value))
+			// Shared memory is visible to both sides and cannot be transferred.
+			if (isTypedArray(value) && !(value.buffer instanceof SharedArrayBuffer))
 				transferList.push(value.buffer);
 		}
 		self.postMessage({id, out}, transferList);
 	} catch (err) {
 		self.postMessage({id, error: err.message});
 	}
-};
+}

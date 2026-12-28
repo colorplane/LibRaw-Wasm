@@ -3,7 +3,6 @@ export default class LibRaw {
 		this.worker = new Worker(new URL('./worker.js', import.meta.url), {type:"module"});
 		this.pending = new Map();      // id -> { resolve, reject }
 		this.nextId = 0;
-		this.tail = Promise.resolve(); // serializes calls on this (stateful) instance
 		this.disposed = false;
 		this.incrementalControl = null;
 		this.incrementalReader = null;
@@ -39,8 +38,10 @@ export default class LibRaw {
 	}
 
 	runFnWithEvents(fn, args, onEvent) {
-		let exec = () => new Promise((resolve, reject)=>{
-			if(this.disposed) { // disposed while queued behind an earlier call
+		// The worker runs calls one at a time in this order, so a caller can queue
+		// several without waiting for the page to handle each reply.
+		return new Promise((resolve, reject)=>{
+			if(this.disposed) {
 				reject(new Error('LibRaw disposed'));
 				return;
 			}
@@ -52,10 +53,6 @@ export default class LibRaw {
 				}
 			}).filter(a=>a));
 		});
-		// Only one call in flight per instance; a rejection must not break the chain.
-		let result = this.tail.then(exec, exec);
-		this.tail = result.then(()=>{}, ()=>{});
-		return result;
 	}
 
 	runFn(fn, ...args) {
@@ -347,6 +344,24 @@ export default class LibRaw {
 	 */
 	async rawImagePreview(maxDimension = 1024) {
 		return await this.runFn('rawImagePreview', Math.max(1, Math.round(maxDimension)));
+	}
+
+	/**
+	 * Retrieve the same overview at half the sensor's width and height. The size
+	 * comes from the opened file, so this can be queued together with openBlob().
+	 * `maxDimension` bounds the longer side when it is not 0. `shared` returns the
+	 * samples in a SharedArrayBuffer, which other workers can read without a copy.
+	 */
+	async rawImageHalfPreview({maxDimension = 0, shared = false} = {}) {
+		return await this.runFn('rawImageHalfPreview', Math.max(0, Math.round(maxDimension)), !!shared);
+	}
+
+	/**
+	 * Retrieve rawImagePreview() with Colorplane's shadow-color correction, using
+	 * the decoder's threads. `plan` holds integer levels and areas in mosaic pixels.
+	 */
+	async rawImageBalancedPreview(maxDimension, plan) {
+		return await this.runFn('rawImageBalancedPreview', Math.max(1, Math.round(maxDimension)), plan);
 	}
 
 	/**
